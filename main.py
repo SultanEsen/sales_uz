@@ -690,6 +690,96 @@ else:
         with col_d2:
             st.dataframe(dist_df, use_container_width=True, hide_index=True, height=250)
 
+        # --- Массовая загрузка аптек (Тип 1) ---
+        st.write("---")
+        st.subheader("🏥 Массовая загрузка аптек (Тип 1)")
+
+        col_ph1, col_ph2 = st.columns([2, 1])
+
+        with col_ph1:
+            st.info(
+                "Обязательные колонки в Excel: **ИНН**, **Название**, **Район/Город**, **Регион**. Все загруженные аптеки по умолчанию будут иметь Тип 1 (без привязки к рабочему месту).")
+            ph_file = st.file_uploader("Выберите Excel-файл со списком аптек", type="xlsx",
+                                       key="bulk_pharms_upload")
+
+            update_existing = st.checkbox("Обновлять название/район/регион, если ИНН уже есть в базе", value=False)
+            sync_dicts = st.checkbox("Автоматически добавить новые регионы и районы в справочники", value=True)
+
+            if ph_file and st.button("📥 Загрузить аптеки в базу", type="primary"):
+                df_ph = pd.read_excel(ph_file)
+                req_cols = ['ИНН', 'Название', 'Район/Город', 'Регион']
+
+                if not all(c in df_ph.columns for c in req_cols):
+                    st.error(f"Ошибка структуры! В файле должны быть колонки: {', '.join(req_cols)}")
+                else:
+                    # Очистка данных
+                    df_ph['ИНН'] = df_ph['ИНН'].fillna('').astype(str).str.replace(r'\.0$', '',
+                                                                                   regex=True).str.strip()
+                    df_ph['Название'] = df_ph['Название'].fillna('Без названия').astype(str).str.strip()
+                    df_ph['Район/Город'] = df_ph['Район/Город'].fillna('').astype(str).str.strip()
+                    df_ph['Регион'] = df_ph['Регион'].fillna('').astype(str).str.strip()
+
+                    # Проверка ИНН на 9 цифр
+                    valid_mask = df_ph['ИНН'].str.fullmatch(r'^\d{9}$')
+                    invalid_count = (~valid_mask).sum()
+
+                    df_valid = df_ph[valid_mask].drop_duplicates(subset=['ИНН'])
+
+                    if df_valid.empty:
+                        st.error("В файле не найдено ни одного корректного 9-значного ИНН.")
+                    else:
+                        records = list(zip(
+                            df_valid['ИНН'],
+                            df_valid['Название'],
+                            df_valid['Регион'],
+                            df_valid['Район/Город']
+                        ))
+
+                        if update_existing:
+                            conn.executemany(
+                                "INSERT OR REPLACE INTO pharmacies (inn, pharmacy_name, region, district) VALUES (?, ?, ?, ?)",
+                                records
+                            )
+                        else:
+                            conn.executemany(
+                                "INSERT OR IGNORE INTO pharmacies (inn, pharmacy_name, region, district) VALUES (?, ?, ?, ?)",
+                                records
+                            )
+
+                        # При необходимости пополняем справочники регионов и районов
+                        if sync_dicts:
+                            regs = [(r, r) for r in df_valid['Регион'].unique() if r]
+                            dists = [(d, d) for d in df_valid['Район/Город'].unique() if d]
+                            conn.executemany(
+                                "INSERT OR IGNORE INTO region_dictionary (original_name, unified_name) VALUES (?, ?)",
+                                regs
+                            )
+                            conn.executemany(
+                                "INSERT OR IGNORE INTO district_dictionary (original_name, unified_name) VALUES (?, ?)",
+                                dists
+                            )
+
+                        conn.commit()
+                        st.success(f"✅ Обработано уникальных аптек: **{len(records)}**.")
+                        if invalid_count > 0:
+                            st.warning(f"⚠️ Пропущено строк с некорректным ИНН (не 9 цифр): **{invalid_count}**.")
+
+        with col_ph2:
+            total_in_db = conn.execute("SELECT COUNT(*) FROM pharmacies").fetchone()[0]
+            st.metric("Всего аптек в базе", f"{total_in_db:,}".replace(",", " "))
+
+            # Кнопка скачивания пустого шаблона
+            tpl_df = pd.DataFrame(columns=['ИНН', 'Название', 'Район/Город', 'Регион'])
+            buf_tpl = io.BytesIO()
+            with pd.ExcelWriter(buf_tpl, engine='xlsxwriter') as w:
+                tpl_df.to_excel(w, index=False, sheet_name='Шаблон')
+            st.download_button(
+                "📄 Скачать шаблон Excel",
+                buf_tpl.getvalue(),
+                "Pharmacies_Template.xlsx",
+                use_container_width=True
+            )
+
         # --- Управление дистрибьюторами ---
         st.write("---")
         st.subheader("🏢 Управление дистрибьюторами")
