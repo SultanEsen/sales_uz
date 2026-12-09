@@ -5,6 +5,7 @@ import io
 import hashlib
 import secrets
 from datetime import datetime
+import altair as alt
 
 # ==========================================
 # 0. НАСТРОЙКИ СТРАНИЦЫ И ФУНКЦИИ
@@ -29,19 +30,28 @@ conn = sqlite3.connect('sales_data.db', check_same_thread=False)
 def init_db():
     conn.execute('''CREATE TABLE IF NOT EXISTS pharmacies (inn TEXT PRIMARY KEY, pharmacy_name TEXT)''')
 
-    # ДОБАВЛЕНО: Безопасное добавление колонки с районом для старых баз
+    # Безопасное добавление колонок района и региона для старых баз
     try:
         conn.execute("ALTER TABLE pharmacies ADD COLUMN district TEXT")
     except sqlite3.OperationalError:
-        pass  # Колонка уже существует
+        pass
+
+    try:
+        conn.execute("ALTER TABLE pharmacies ADD COLUMN region TEXT")
+    except sqlite3.OperationalError:
+        pass
 
     conn.execute(
         '''CREATE TABLE IF NOT EXISTS product_dictionary (id INTEGER PRIMARY KEY AUTOINCREMENT, original_name TEXT, unified_name TEXT, product_line TEXT)''')
+    conn.execute(
+        '''CREATE TABLE IF NOT EXISTS region_dictionary (original_name TEXT PRIMARY KEY, unified_name TEXT)''')
     conn.execute(
         '''CREATE TABLE IF NOT EXISTS district_dictionary (original_name TEXT PRIMARY KEY, unified_name TEXT)''')
     conn.execute(
         '''CREATE TABLE IF NOT EXISTS raw_sales (id INTEGER PRIMARY KEY AUTOINCREMENT, period TEXT, distributor_name TEXT, inn TEXT, customer TEXT, address TEXT, district TEXT, region TEXT, product_id INTEGER, amount REAL, source TEXT, load_date TIMESTAMP)''')
     conn.execute('''CREATE TABLE IF NOT EXISTS workplaces (workplace_id TEXT PRIMARY KEY, rep_line TEXT)''')
+    conn.execute(
+        '''CREATE TABLE IF NOT EXISTS type3_shares (unified_name TEXT PRIMARY KEY, share_line2 REAL, share_line3 REAL)''')
     conn.execute(
         '''CREATE TABLE IF NOT EXISTS monthly_pharmacy_type (inn TEXT, period TEXT, pharmacy_type INTEGER, PRIMARY KEY (inn, period))''')
     conn.execute(
@@ -62,6 +72,7 @@ def init_db():
                      ("admin", hash_password("12345"), secrets.token_hex(16)))
 
     conn.commit()
+
 
 init_db()
 
@@ -88,7 +99,6 @@ if not st.session_state.authenticated:
             username = st.text_input("Логин")
             password = st.text_input("Пароль", type="password")
             if st.form_submit_button("Войти"):
-                # Ищем пользователя и сверяем зашифрованный пароль
                 user_data = conn.execute("SELECT password_hash, token FROM users WHERE username=?",
                                          (username,)).fetchone()
                 if user_data and user_data[0] == hash_password(password):
@@ -120,7 +130,6 @@ else:
     with tab1:
         distributors_list = [row[0] for row in conn.execute("SELECT name FROM distributors ORDER BY name").fetchall()]
 
-        # ДОБАВЛЕНО: Заглушка, чтобы заставить пользователя сделать осознанный выбор
         dist_options = ["➖ Выберите дистрибьютора ➖"] + distributors_list if distributors_list else [
             "Нет дистрибьюторов"]
         distributor = st.selectbox("Дистрибьютор:", dist_options)
@@ -128,7 +137,6 @@ else:
         uploaded_file = st.file_uploader("Выберите Excel-файл продаж", type="xlsx")
 
         if uploaded_file:
-            # ДОБАВЛЕНО: Блокировка загрузки, если дистрибьютор не выбран
             if distributor in ["➖ Выберите дистрибьютора ➖", "Нет дистрибьюторов"]:
                 st.warning(
                     "⚠️ Пожалуйста, сначала выберите дистрибьютора из списка выше, чтобы система знала, к кому привязать продажи.")
@@ -148,7 +156,7 @@ else:
                     df['inn'] = df['inn'].fillna('').astype(str).str.replace(r'\.0$', '', regex=True).str.strip()
 
                     empty_mask = df['product_name'].isna() | df['sale_date'].isna() | df['amount'].isna() | (
-                                df['inn'] == '')
+                            df['inn'] == '')
 
                     if empty_mask.any():
                         empty_rows = (df.index[empty_mask] + 2).tolist()
@@ -178,6 +186,10 @@ else:
                                 'original_name'].tolist()
                             unknown_prods = set(df['product_name'].dropna().unique()) - set(prod_dict)
 
+                            reg_dict = pd.read_sql("SELECT original_name FROM region_dictionary", conn)[
+                                'original_name'].tolist()
+                            unknown_regs = set(df['region'].dropna().unique()) - set(reg_dict)
+
                             dist_dict = pd.read_sql("SELECT original_name FROM district_dictionary", conn)[
                                 'original_name'].tolist()
                             unknown_dists = set(df['district'].dropna().unique()) - set(dist_dict)
@@ -197,6 +209,30 @@ else:
                                             (selected, unified, prod_line))
                                         conn.commit()
                                         st.rerun()
+
+                            elif unknown_regs:
+                                st.warning(f"Найдено {len(unknown_regs)} новых регионов.")
+                                existing_unified_regs = pd.read_sql(
+                                    "SELECT DISTINCT unified_name FROM region_dictionary WHERE unified_name IS NOT NULL",
+                                    conn)['unified_name'].tolist()
+                                reg_options = ["➕ Создать новый..."] + sorted(existing_unified_regs)
+
+                                with st.form("add_reg", clear_on_submit=True):
+                                    selected_reg = st.selectbox("Регион из файла:", list(unknown_regs))
+                                    chosen_reg_unified = st.selectbox("Выберите существующий регион:", reg_options)
+                                    new_reg_unified = st.text_input(
+                                        "Или введите новое название (если выбрали 'Создать новый...'):")
+
+                                    if st.form_submit_button("Добавить в справочник"):
+                                        final_reg_unified = new_reg_unified.strip() if chosen_reg_unified == "➕ Создать новый..." else chosen_reg_unified
+                                        if not final_reg_unified:
+                                            st.error("Ошибка: Выберите регион из списка или введите новое название!")
+                                        else:
+                                            conn.execute(
+                                                "INSERT INTO region_dictionary (original_name, unified_name) VALUES (?, ?)",
+                                                (selected_reg, final_reg_unified))
+                                            conn.commit()
+                                            st.rerun()
 
                             elif unknown_dists:
                                 st.warning(f"Найдено {len(unknown_dists)} новых городов/районов.")
@@ -225,15 +261,17 @@ else:
                             elif unknown_inns:
                                 st.error(f"БЛОКИРОВКА: Найдено {len(unknown_inns)} новых аптек.")
                                 missing_df = df[df['inn'].isin(unknown_inns)][
-                                    ['inn', 'customer', 'address', 'district']].drop_duplicates('inn')
+                                    ['inn', 'customer', 'address', 'region', 'district']].drop_duplicates('inn')
                                 st.dataframe(missing_df.head(5), use_container_width=True)
 
                                 avail_wps = pd.read_sql("SELECT workplace_id FROM workplaces", conn)[
                                     'workplace_id'].tolist()
-                                valid_dists = pd.read_sql(
+                                valid_regs = sorted(pd.read_sql(
+                                    "SELECT DISTINCT unified_name FROM region_dictionary WHERE unified_name IS NOT NULL",
+                                    conn)['unified_name'].dropna().unique().tolist())
+                                valid_dists = sorted(pd.read_sql(
                                     "SELECT DISTINCT unified_name FROM district_dictionary WHERE unified_name IS NOT NULL",
-                                    conn)['unified_name'].dropna().unique().tolist()
-                                valid_dists = sorted(valid_dists)
+                                    conn)['unified_name'].dropna().unique().tolist())
 
                                 with st.form("add_pharmacy"):
                                     st.write(
@@ -243,7 +281,15 @@ else:
                                     row_data = missing_df[missing_df['inn'] == sel_inn].iloc[
                                         0] if not missing_df.empty else None
                                     def_name = row_data['customer'] if row_data is not None else ""
+                                    raw_reg = row_data['region'] if row_data is not None else ""
                                     raw_dist = row_data['district'] if row_data is not None else ""
+
+                                    def_unified_reg = conn.execute(
+                                        "SELECT unified_name FROM region_dictionary WHERE original_name=?",
+                                        (raw_reg,)).fetchone()
+                                    def_unified_reg = def_unified_reg[0] if def_unified_reg else ""
+                                    reg_idx = valid_regs.index(
+                                        def_unified_reg) if def_unified_reg in valid_regs else 0
 
                                     def_unified_dist = conn.execute(
                                         "SELECT unified_name FROM district_dictionary WHERE original_name=?",
@@ -253,6 +299,9 @@ else:
                                         def_unified_dist) if def_unified_dist in valid_dists else 0
 
                                     ph_name = st.text_input("Название аптеки:", value=def_name)
+                                    ph_region = st.selectbox("Регион аптеки:",
+                                                             valid_regs if valid_regs else ["Нет регионов"],
+                                                             index=reg_idx if valid_regs else 0)
                                     ph_district = st.selectbox("Район аптеки:",
                                                                valid_dists if valid_dists else ["Нет районов"],
                                                                index=dist_idx if valid_dists else 0)
@@ -272,9 +321,9 @@ else:
                                                     "Аптека Тип 2 обязана иметь ровно 1 привязанное рабочее место!")
                                                 has_error = True
                                             else:
-                                                wp_line = \
-                                                conn.execute("SELECT rep_line FROM workplaces WHERE workplace_id = ?",
-                                                             (workplaces[0],)).fetchone()[0]
+                                                wp_line = conn.execute(
+                                                    "SELECT rep_line FROM workplaces WHERE workplace_id = ?",
+                                                    (workplaces[0],)).fetchone()[0]
                                                 if wp_line != 'Линия 1':
                                                     st.error(
                                                         f"Ошибка: Аптека Тип 2 привязывается только к РМ из 'Линия 1' (выбрано: {wp_line})!")
@@ -282,8 +331,8 @@ else:
 
                                         if not has_error:
                                             conn.execute(
-                                                "INSERT INTO pharmacies (inn, pharmacy_name, district) VALUES (?, ?, ?)",
-                                                (sel_inn, ph_name, ph_district))
+                                                "INSERT INTO pharmacies (inn, pharmacy_name, region, district) VALUES (?, ?, ?, ?)",
+                                                (sel_inn, ph_name, ph_region, ph_district))
                                             for p in file_periods:
                                                 conn.execute(
                                                     "INSERT INTO monthly_pharmacy_type (inn, period, pharmacy_type) VALUES (?, ?, ?)",
@@ -298,9 +347,9 @@ else:
                             else:
                                 overlaps = []
                                 for p in file_periods:
-                                    count = \
-                                    conn.execute("SELECT COUNT(*) FROM raw_sales WHERE distributor_name=? AND period=?",
-                                                 (distributor, p)).fetchone()[0]
+                                    count = conn.execute(
+                                        "SELECT COUNT(*) FROM raw_sales WHERE distributor_name=? AND period=?",
+                                        (distributor, p)).fetchone()[0]
                                     if count > 0:
                                         overlaps.append(p)
 
@@ -348,6 +397,7 @@ else:
 
                                         st.success("Загружено успешно!")
                                         st.rerun()
+
     # === ВКЛАДКА 2: РАСПРЕДЕЛЕНИЕ И ОТЧЕТНОСТЬ ===
     with tab2:
         if conn.execute("SELECT COUNT(*) FROM raw_sales").fetchone()[0] == 0:
@@ -358,11 +408,9 @@ else:
             all_wps = [row[0] for row in conn.execute("SELECT workplace_id FROM workplaces").fetchall()] + [
                 'Не покрыт', 'Без линии', 'empty WP']
 
-            # Выгружаем список дистрибьюторов, по которым есть продажи
             all_dists_tab2 = sorted([row[0] for row in conn.execute(
                 "SELECT DISTINCT distributor_name FROM raw_sales WHERE distributor_name IS NOT NULL").fetchall()])
 
-            # Разбиваем фильтры на 3 колонки
             c1, c2, c3 = st.columns(3)
             selected_periods = c1.multiselect("Фильтр по месяцам:", all_periods, default=all_periods)
             selected_dists_tab2 = c2.multiselect("Фильтр по дистрибьюторам:", all_dists_tab2,
@@ -373,22 +421,23 @@ else:
                 p_placeholders = ', '.join(['?'] * len(selected_periods))
                 d_placeholders = ', '.join(['?'] * len(selected_dists_tab2))
 
-                # SQL-запрос суммирует продажи одинаковых препаратов в одной аптеке (SUM(rs.amount))
                 query = f"""
                 SELECT 
                     rs.period, SUM(rs.amount) as amount, rs.inn,
+                    IFNULL(rd.unified_name, IFNULL(rs.region, 'Не указан')) as region,
                     dd.unified_name as district,
                     pd.unified_name as product, pd.product_line,
                     IFNULL(mpt.pharmacy_type, 1) as ptype,
                     IFNULL(ph.pharmacy_name, 'Без названия') as pharm_name
                 FROM raw_sales rs
                 LEFT JOIN product_dictionary pd ON rs.product_id = pd.id
+                LEFT JOIN region_dictionary rd ON rs.region = rd.original_name
                 LEFT JOIN district_dictionary dd ON rs.district = dd.original_name
                 LEFT JOIN monthly_pharmacy_type mpt ON rs.inn = mpt.inn AND rs.period = mpt.period
                 LEFT JOIN pharmacies ph ON rs.inn = ph.inn
                 WHERE rs.period IN ({p_placeholders})
                   AND rs.distributor_name IN ({d_placeholders}) 
-                GROUP BY rs.period, rs.inn, dd.unified_name, pd.unified_name, pd.product_line, ptype, pharm_name
+                GROUP BY rs.period, rs.inn, IFNULL(rd.unified_name, IFNULL(rs.region, 'Не указан')), dd.unified_name, pd.unified_name, pd.product_line, ptype, pharm_name
                 """
                 params = tuple(selected_periods) + tuple(selected_dists_tab2)
                 df_raw = pd.read_sql(query, conn, params=params)
@@ -411,20 +460,18 @@ else:
 
                     for _, row in df_raw.iterrows():
                         period, amt, inn = row['period'], row['amount'], row['inn']
-                        dist, prod, pline, ptype = row['district'], row['product'], row['product_line'], row[
-                            'ptype']
+                        reg, dist, prod, pline, ptype = row['region'], row['district'], row['product'], row[
+                            'product_line'], row['ptype']
                         ph_name = row['pharm_name']
 
                         wps = pharm_wps_dict.get((inn, period), [])
 
-
                         def add_row(wp, force_line=pline):
-                            dist_data.append([period, dist, inn, ph_name, prod, force_line, wp, amt])
-
+                            dist_data.append([period, reg, dist, inn, ph_name, prod, force_line, wp, amt])
 
                         def split_row(wp, fraction, force_line=pline):
-                            dist_data.append([period, dist, inn, ph_name, prod, force_line, wp, amt * fraction])
-
+                            dist_data.append(
+                                [period, reg, dist, inn, ph_name, prod, force_line, wp, amt * fraction])
 
                         if ptype == 1 or not wps:
                             add_row('Не покрыт')
@@ -473,16 +520,14 @@ else:
                             direct_wp = next((w for w in wps if w['rep_line'] == pline), None)
                             add_row(direct_wp['workplace_id'] if direct_wp else 'Без линии')
 
-                    df_flat = pd.DataFrame(dist_data,
-                                           columns=['Период', 'Город/Район', 'ИНН Аптеки', 'Название Аптеки',
-                                                    'Препарат', 'Линия', 'Рабочее место', 'Сумма'])
+                    df_flat = pd.DataFrame(dist_data, columns=['Период', 'Регион', 'Город/Район', 'ИНН Аптеки',
+                                                               'Название Аптеки',
+                                                               'Препарат', 'Линия', 'Рабочее место', 'Сумма'])
 
-                    # Страховочная группировка дублей после распределения долей
                     df_flat = df_flat.groupby(
-                        ['Период', 'Город/Район', 'ИНН Аптеки', 'Название Аптеки', 'Препарат', 'Линия',
+                        ['Период', 'Регион', 'Город/Район', 'ИНН Аптеки', 'Название Аптеки', 'Препарат', 'Линия',
                          'Рабочее место'], as_index=False)['Сумма'].sum()
 
-                    # Применяем фильтр по рабочим местам
                     df_flat = df_flat[df_flat['Рабочее место'].isin(selected_wps)]
 
                     st.dataframe(df_flat, use_container_width=True)
@@ -569,7 +614,45 @@ else:
         with col_p2:
             st.dataframe(prod_df, use_container_width=True, hide_index=True, height=250)
 
-        # --- ДОБАВЛЕНО: Справочник городов/районов ---
+        # --- Справочник регионов ---
+        st.write("---")
+        st.subheader("🌍 Справочник регионов")
+
+        reg_df = pd.read_sql(
+            "SELECT original_name as 'Оригинальное название (из Excel)', unified_name as 'Единое название (в отчетах)' FROM region_dictionary",
+            conn)
+
+        col_r1, col_r2 = st.columns([1, 2])
+
+        with col_r1:
+            st.write("**Редактирование региона**")
+            if not reg_df.empty:
+                sel_reg_edit = st.selectbox("Выберите регион для исправления:",
+                                            reg_df['Оригинальное название (из Excel)'].tolist())
+
+                current_reg_unified = reg_df.loc[
+                    reg_df['Оригинальное название (из Excel)'] == sel_reg_edit, 'Единое название (в отчетах)'].values[
+                    0]
+
+                with st.form("edit_region_form"):
+                    new_reg_unified_edit = st.text_input("Унифицированное название:", value=current_reg_unified)
+
+                    if st.form_submit_button("💾 Сохранить изменения"):
+                        if new_reg_unified_edit.strip():
+                            conn.execute("UPDATE region_dictionary SET unified_name = ? WHERE original_name = ?",
+                                         (new_reg_unified_edit.strip(), sel_reg_edit))
+                            conn.commit()
+                            st.success("Изменения сохранены!")
+                            st.rerun()
+                        else:
+                            st.warning("Название не может быть пустым.")
+            else:
+                st.info("Справочник пока пуст.")
+
+        with col_r2:
+            st.dataframe(reg_df, use_container_width=True, hide_index=True, height=250)
+
+        # --- Справочник городов/районов ---
         st.write("---")
         st.subheader("🗺️ Справочник городов/районов")
 
@@ -987,9 +1070,6 @@ else:
                 st.write("---")
 
                 # --- СРЕДНИЙ РЯД: Динамика и Линии ---
-                import altair as alt
-
-                # ИСПРАВЛЕНО: Теперь колонки делятся ровно пополам
                 c1, c2 = st.columns(2)
 
                 with c1:
@@ -1049,25 +1129,25 @@ else:
                     prods_str = "','".join(safe_products)
 
                     df_wp = pd.read_sql(f"""
-                                        SELECT 
-                                            w.workplace_id as 'Рабочее место',
-                                            SUM(rs.amount * 1.0 / c.wp_count) as 'Объем продаж'
-                                        FROM raw_sales rs
-                                        JOIN monthly_pharmacy_workplaces w 
-                                            ON rs.inn = w.inn AND rs.period = w.period
-                                        JOIN (
-                                            SELECT inn, period, COUNT(workplace_id) as wp_count
-                                            FROM monthly_pharmacy_workplaces
-                                            GROUP BY inn, period
-                                        ) c ON w.inn = c.inn AND w.period = c.period
-                                        LEFT JOIN product_dictionary pd ON rs.product_id = pd.id
-                                        WHERE rs.period IN ('{periods_str}')
-                                          AND rs.distributor_name IN ('{dists_str}')
-                                          AND IFNULL(pd.original_name, 'Неизвестный препарат') IN ('{prods_str}')
-                                        GROUP BY w.workplace_id
-                                        ORDER BY 'Объем продаж' DESC
-                                        LIMIT 10
-                                    """, conn)
+                        SELECT 
+                            w.workplace_id as 'Рабочее место',
+                            SUM(rs.amount * 1.0 / c.wp_count) as 'Объем продаж'
+                        FROM raw_sales rs
+                        JOIN monthly_pharmacy_workplaces w 
+                            ON rs.inn = w.inn AND rs.period = w.period
+                        JOIN (
+                            SELECT inn, period, COUNT(workplace_id) as wp_count
+                            FROM monthly_pharmacy_workplaces
+                            GROUP BY inn, period
+                        ) c ON w.inn = c.inn AND w.period = c.period
+                        LEFT JOIN product_dictionary pd ON rs.product_id = pd.id
+                        WHERE rs.period IN ('{periods_str}')
+                          AND rs.distributor_name IN ('{dists_str}')
+                          AND IFNULL(pd.original_name, 'Неизвестный препарат') IN ('{prods_str}')
+                        GROUP BY w.workplace_id
+                        ORDER BY 'Объем продаж' DESC
+                        LIMIT 10
+                    """, conn)
 
                     if not df_wp.empty:
                         df_wp = df_wp.set_index('Рабочее место')
